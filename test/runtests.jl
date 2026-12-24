@@ -1,0 +1,166 @@
+# Verification of SolidFiniteElement.jl
+#
+# 1. Material: hardening curve interpolation, elastic step, plastic step on the yield surface,
+#    consistent tangent against central finite differences, pure shear against the closed form.
+# 2. Patch test on a distorted hexahedral mesh: a linear displacement field on the boundary gives
+#    the exact interior displacements and a uniform stress (with and without B-bar).
+# 3. A bar in tension follows the hardening curve exactly (hexahedra and tetrahedra).
+# 4. Elastic cantilever against Timoshenko beam theory.
+# 5. Explicit stepping: a bar pulled and held settles on the static force; energy balance.
+
+using SolidFiniteElement, Ferrite, Tensors, LinearAlgebra, Test
+const SFE = SolidFiniteElement
+
+const HARD = IsotropicHardening([0.0, 0.002, 0.02, 0.1], [586.0, 610.0, 700.0, 793.0])   # MPa, ~ESR-3037 5/8 in anchor steel
+const E = 200e3; const ν = 0.3
+
+function solid_dh(grid)
+    ip = Ferrite.geometric_interpolation(getcelltype(grid))
+    dh = DofHandler(grid); add!(dh, :u, ip^3); close!(dh)
+    return dh
+end
+nodes_on(grid, pred) = findall(n -> pred(n.x), grid.nodes)
+
+@testset "SolidFiniteElement" begin
+
+@testset "J2 return mapping" begin
+    @test yield_stress(HARD, 0.0) == (586.0, (610.0 - 586.0) / 0.002)
+    @test yield_stress(HARD, 0.02)[1] ≈ 700.0
+    @test yield_stress(HARD, 0.5) == (793.0, 0.0)
+    @test yield_stress(IsotropicHardening(50.0, 1000.0), 0.01) == (60.0, 1000.0)
+    mat = J2Solid(E, ν, HARD)
+    ε = SymmetricTensor{2,3}((1e-3, 2e-4, -3e-4, 0.0, 0.0, 5e-4))
+    σ, C, st = return_mapping(mat, ε, PointState())
+    @test C == mat.C && st.ε̄p == 0 && σ ≈ mat.C ⊡ ε
+    # plastic step: on the hardened yield surface, consistent tangent = finite differences, symmetric
+    st0 = PointState(SymmetricTensor{2,3}((2e-3, -1e-3, -1e-3, 0.0, 0.0, 1e-3)), 0.004)
+    ε0 = SymmetricTensor{2,3}((8e-3, -2e-3, -2e-3, 1e-3, 0.0, 3e-3))
+    σ0, Cep, st1 = return_mapping(mat, ε0, st0)
+    @test von_mises(σ0) ≈ yield_stress(HARD, st1.ε̄p)[1] rtol = 1e-10
+    @test st1.ε̄p > st0.ε̄p
+    @test tr(st1.εp - st0.εp) ≈ 0 atol = 1e-15          # plastic incompressibility
+    h = 1e-7
+    for (i, j) in ((1, 1), (2, 2), (3, 3), (1, 2), (2, 3), (1, 3))
+        dε = SymmetricTensor{2,3}((a, b) -> ((a == i && b == j) || (a == j && b == i)) ? h : 0.0)
+        σp = return_mapping(mat, ε0 + dε, st0)[1]; σm = return_mapping(mat, ε0 - dε, st0)[1]
+        fd = (σp - σm) / (2h)
+        @test maximum(abs, fd - (i == j ? Cep[:, :, i, j] : Cep[:, :, i, j] + Cep[:, :, j, i])) < 1e-4 * E
+    end
+    # pure shear with linear hardening: τ = μ (γ − γp), γp = (3μγ − √3 fy) / (3μ + H) after yield
+    lin = J2Solid(E, ν, IsotropicHardening(400.0, 5000.0)); μ = lin.μ
+    st = PointState(); τ = 0.0
+    for k in 1:200
+        γ = 0.02k / 200
+        σ, _, st = return_mapping(lin, SymmetricTensor{2,3}((0.0, γ / 2, 0.0, 0.0, 0.0, 0.0)), st)
+        τ = σ[1, 2]
+        γp = max(0.0, (3μ * γ - sqrt(3) * 400.0) / (3μ + 5000.0))
+        @test τ ≈ μ * (γ - γp) rtol = 1e-9
+    end
+    @test τ > 400 / sqrt(3)
+end
+
+@testset "patch test on a distorted hexahedral mesh" begin
+    grid = generate_grid(Hexahedron, (2, 2, 2), Vec(0.0, 0.0, 0.0), Vec(1.0, 1.0, 1.0))
+    nodes = copy(grid.nodes)
+    for (i, n) in enumerate(nodes)
+        x = n.x
+        all(0 < c < 1 for c in x) && (nodes[i] = Ferrite.Node(x + Vec(0.11, -0.07, 0.09)))
+    end
+    grid = Grid(grid.cells, nodes; facetsets = Ferrite.getfacetsets(grid))
+    A = Tensor{2,3}((1e-3, 2e-4, -1e-4, 3e-4, -5e-4, 2e-4, 1e-4, 4e-4, 6e-4))
+    boundary = Set(n for fs in values(Ferrite.getfacetsets(grid)) for f in fs for n in Ferrite.facets(grid.cells[f.idx[1]])[f.idx[2]])
+    interior = setdiff(1:getnnodes(grid), boundary)
+    @test length(interior) == 1
+    for bbar in (true, false)
+        dh = solid_dh(grid); model = PlasticSolidModel(dh, J2Solid(E, ν, HARD); bbar)
+        ch = ConstraintHandler(dh); add!(ch, Dirichlet(:u, boundary, (x, t) -> t * (A ⋅ x), [1, 2, 3])); close!(ch)
+        r = solve_nonlinear(model, ch; Δt = 1.0, Δt_max = 1.0)
+        nd = node_dofs(dh); i = interior[1]
+        @test [r.u[nd[a, i]] for a in 1:3] ≈ collect(A ⋅ grid.nodes[i].x) atol = 1e-12
+        σref = J2Solid(E, ν).C ⊡ symmetric(A)
+        for res in element_results(model, r.u), p in res
+            @test p.σ ≈ σref atol = 1e-9 * E
+            @test p.ε̄p == 0
+        end
+    end
+end
+
+function tension_bar(celltype, n, Lz; δ, steps)
+    grid = generate_grid(celltype, (1, 1, n), Vec(0.0, 0.0, 0.0), Vec(1.0, 1.0, Lz))
+    dh = solid_dh(grid); model = PlasticSolidModel(dh, J2Solid(E, ν, HARD))
+    ch = ConstraintHandler(dh)
+    add!(ch, Dirichlet(:u, getfacetset(grid, "bottom"), (x, t) -> 0.0, 3))
+    add!(ch, Dirichlet(:u, getfacetset(grid, "left"), (x, t) -> 0.0, 1))
+    add!(ch, Dirichlet(:u, getfacetset(grid, "front"), (x, t) -> 0.0, 2))
+    add!(ch, Dirichlet(:u, getfacetset(grid, "top"), (x, t) -> δ * t, 3))
+    close!(ch)
+    nd = node_dofs(dh); top = nd[3, nodes_on(grid, x -> x[3] > Lz - 1e-9)]
+    r = solve_nonlinear(model, ch; reaction_dofs = top, Δt = 1 / steps, Δt_max = 1 / steps, rtol = 1e-10)
+    return r, model
+end
+
+@testset "bar in tension follows the hardening curve" begin
+    for (celltype, n) in ((Hexahedron, 4), (Tetrahedron, 4))
+        r, model = tension_bar(celltype, n, 4.0; δ = 4.0 * 0.03, steps = 30)
+        @test r.converged && all(<=(6), r.iterations[2:end])
+        for (k, t) in enumerate(r.t)
+            k == 1 && continue
+            ε = 0.03t; σ = r.P[k]                     # area 1
+            # elastic until fy, then σ = σy(εp) with εp = ε − σ/E: invert the piecewise-linear curve
+            σref = E * ε
+            if σref > HARD.σ[1]
+                lo, hi = HARD.σ[1], E * ε
+                for _ in 1:200
+                    s = (lo + hi) / 2
+                    yield_stress(HARD, ε - s / E)[1] > s ? (lo = s) : (hi = s)
+                end
+                σref = (lo + hi) / 2
+            end
+            @test σ ≈ σref rtol = 1e-7
+        end
+        res = element_results(model, r.u)
+        @test all(p -> isapprox(p.σ[3, 3], r.P[end]; rtol = 1e-7), Iterators.flatten(res))
+        @test all(p -> abs(p.σ[1, 1]) < 1e-6 * r.P[end], Iterators.flatten(res))
+    end
+end
+
+@testset "elastic cantilever vs Timoshenko" begin
+    L, b, h = 100.0, 10.0, 10.0; P = 1000.0
+    grid = generate_grid(Hexahedron, (40, 4, 4), Vec(0.0, 0.0, 0.0), Vec(L, b, h))
+    dh = solid_dh(grid); model = PlasticSolidModel(dh, J2Solid(E, ν))
+    ch = ConstraintHandler(dh); add!(ch, Dirichlet(:u, getfacetset(grid, "left"), (x, t) -> zero(Vec{3}), [1, 2, 3])); close!(ch)
+    nd = node_dofs(dh); tip = nodes_on(grid, x -> x[1] > L - 1e-9)
+    fext = zeros(ndofs(dh)); for n in tip; fext[nd[3, n]] = -P / length(tip); end
+    r = solve_nonlinear(model, ch; f_ext = t -> t * fext, Δt = 1.0, Δt_max = 1.0)
+    δ = -minimum(r.u[nd[3, n]] for n in tip)
+    I = b * h^3 / 12; G = E / (2(1 + ν))
+    δref = P * L^3 / (3E * I) + P * L / (5 / 6 * G * b * h)
+    @test δ ≈ δref rtol = 0.03
+end
+
+@testset "explicit stepping: bar pulled and held" begin
+    L = 20.0; A = 4.0
+    grid = generate_grid(Hexahedron, (2, 2, 20), Vec(0.0, 0.0, 0.0), Vec(2.0, 2.0, L))
+    dh = solid_dh(grid); model = PlasticSolidModel(dh, J2Solid(E, ν, HARD); density = 7.85e-9)
+    dt = 0.8 * critical_timestep(model)
+    es = ExplicitSolid(model; dt)
+    @test es.mass_scale == 1.0
+    @test sum(es.mass) ≈ 3 * 7.85e-9 * A * L
+    nd = node_dofs(dh)
+    fix!(es, nd[3, nodes_on(grid, x -> x[3] < 1e-9)])
+    fix!(es, nd[1, nodes_on(grid, x -> x[1] < 1e-9)]); fix!(es, nd[2, nodes_on(grid, x -> x[2] < 1e-9)])
+    δ = 0.01; T1 = 2e-5
+    c = prescribe!(es, nd[3, nodes_on(grid, x -> x[3] > L - 1e-9)], t -> t < T1 ? δ / T1 : 0.0)
+    W = 0.0; R = 0.0
+    while es.t < T1 + 1.5e-4
+        R0 = reaction(es, c); step!(es, dt; damping = es.t < T1 ? 0.0 : 2e5)
+        R = reaction(es, c); es.t <= T1 + dt && (W += 0.5 * (R0 + R) * δ / T1 * dt)
+    end
+    @test R ≈ E * A * δ / L rtol = 0.01
+    @test kinetic_energy(es) < 1e-3 * 0.5 * E * A * δ^2 / L
+    @test W ≈ 0.5 * E * A * δ^2 / L rtol = 0.1          # work of the pull ≈ strain energy (plus the vibration damped out)
+    σ = [p.σ[3, 3] for p in Iterators.flatten(element_results(model, es.u))]
+    @test isapprox(maximum(σ), E * δ / L; rtol = 0.01) && isapprox(minimum(σ), E * δ / L; rtol = 0.01)
+end
+
+end
