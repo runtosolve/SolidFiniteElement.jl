@@ -187,6 +187,50 @@ end
     @test length(edge) == 16 && all(k -> 0.6 < n[k][3] < 0.75, edge)
     shank = [k for (k, i) in enumerate(ids) if 10 < stud.nodes[i].x[3] < 30]
     @test all(k -> abs(n[k][3]) < 1e-12 && dot(n[k], Vec(stud.nodes[ids[k]].x[1], stud.nodes[ids[k]].x[2], 0.0)) / 8 > 0.98, shank)
+    # a nut on the part above the surface: free underside and top, volume
+    bolt = headed_stud_grid(; r_shank = 8.0, r_head = 16.0, t_head = 8.0, embed = 40.0, above = 30.0, h = 4.0, nut = (z = 10.0, t = 8.0, r = 20.0))
+    V = 0.0; dmin = Inf
+    for c in CellIterator(bolt)
+        reinit!(cv, c)
+        for q in 1:8; w = getdetJdV(cv, q); V += w; dmin = min(dmin, w); end
+    end
+    @test dmin > 0
+    @test V ≈ π * (8^2 * 70 + 16^2 * 8 + (20^2 - 8^2) * 8) rtol = 0.04
+    ids, n, A = surface_nodes(bolt)
+    rb(i) = hypot(bolt.nodes[i].x[1], bolt.nodes[i].x[2])
+    under = [k for (k, i) in enumerate(ids) if abs(bolt.nodes[i].x[3] - 50.0) < 1e-9 && 8.01 < rb(i) < 19.9]
+    @test length(under) == 16 && all(k -> n[k] ≈ Vec(0.0, 0.0, -1.0), under)
+    @test sum(A[k] for (k, i) in enumerate(ids) if abs(bolt.nodes[i].x[3] - 50.0) < 1e-9 && rb(i) > 8.01) ≈ π * (20^2 - 8^2) rtol = 0.04
+end
+@testset "threaded internal force" begin
+    g = generate_grid(Hexahedron, (6, 5, 4), Vec(0.0, 0.0, 0.0), Vec(6.0, 5.0, 4.0))
+    dh = DofHandler(g); add!(dh, :u, Lagrange{RefHexahedron,1}()^3); close!(dh)
+    model = PlasticSolidModel(dh, J2Solid(200e3, 0.3, IsotropicHardening(300.0, 1000.0)))
+    u = 0.01 .* sin.(0.37 .* (1:ndofs(dh)))                 # large enough to yield
+    f1 = zeros(ndofs(dh)); SFE.internal_force!(f1, model, u)
+    f2 = zeros(ndofs(dh))                                   # serial path, same states
+    for cell in CellIterator(dh)
+        fe, _ = SFE._element!(model, model.elements[cellid(cell)], cell, u; tangent = false)
+        cd = celldofs(cell); for k in 1:model.nbf; f2[cd[k]] += fe[k]; end
+    end
+    @test f1 ≈ f2
+    @test any(el -> any(st -> st.ε̄p > 0, el.pending), model.elements)
+end
+@testset "structured hex grid" begin
+    xs = lines(10.0; h = 3.0, at = [4.0]); @test xs == [0.0, 2.0, 4.0, 7.0, 10.0]
+    @test lines(1.0; h = 0.5) == [0.0, 0.5, 1.0] && lines(1.0; h = 10.0, at = [0.3, 1.0, 2.0]) == [0.0, 0.3, 1.0]
+    @test lines(50.8; h = 3.0, at = [9.525])[end] == 50.8 && 9.525 in lines(50.8; h = 3.0, at = [9.525])
+    # a 10 × 10 × 2 plate with a hole of radius 2 at its centre and a 4 × 4 wall of thickness 1 standing on it
+    xs = lines(10.0; h = 1.0); zs = [0.0, 1.0, 2.0, 3.0, 4.0]
+    keep(x, y, z) = z < 2 ? hypot(x - 5, y - 5) > 2 : (3 <= x <= 7 && 3 <= y <= 7 && !(4 <= x <= 6 && 4 <= y <= 6))
+    g = structured_hex_grid(xs, xs, zs; keep)
+    @test getncells(g) == 2 * (100 - 12) + 2 * 12
+    @test all(c -> length(unique(c.nodes)) == 8, g.cells)
+    @test length(g.nodes) == length(unique(n.x for n in g.nodes))
+    under = [f for f in boundary_facets(g) if all(g.nodes[i].x[3] < 1e-9 for i in Ferrite.facets(g.cells[f[1]])[f[2]])]
+    ids, n, A = surface_nodes(g; facets = under)
+    @test sum(A) ≈ 100 - 12 && all(k -> n[k] ≈ Vec(0.0, 0.0, -1.0), eachindex(ids))   # underside: the plate less the hole cells
+    @test_throws ArgumentError structured_hex_grid(xs, xs, zs; keep = (x, y, z) -> false)
 end
 
 end

@@ -128,13 +128,43 @@ The global internal force vector alone (for explicit time stepping). States are 
 [`commit!`](@ref).
 """
 function internal_force!(f, model::PlasticSolidModel, u::AbstractVector)
-    fill!(f, 0.0)
-    for cell in CellIterator(model.dh)
-        fe, _ = _element!(model, model.elements[cellid(cell)], cell, u; tangent = false)
-        cd = celldofs(cell)
-        @inbounds for k in 1:model.nbf; f[cd[k]] += fe[k]; end
+    nth = Threads.nthreads(); nc = getncells(model.dh.grid)
+    if nth == 1 || nc < 64
+        fill!(f, 0.0)
+        for cell in CellIterator(model.dh)
+            fe, _ = _element!(model, model.elements[cellid(cell)], cell, u; tangent = false)
+            cd = celldofs(cell)
+            @inbounds for k in 1:model.nbf; f[cd[k]] += fe[k]; end
+        end
+        return f
     end
+    # threads: each has its own scratch copy of the model and its own force vector, summed at the end
+    ws = _workspaces(model, nth, length(f))
+    bounds = round.(Int, range(0, nc; length = nth + 1))
+    Threads.@threads :static for t in 1:nth
+        mt, ft, cc = ws[t]
+        fill!(ft, 0.0)
+        for c in bounds[t]+1:bounds[t+1]
+            reinit!(cc, c)
+            fe, _ = _element!(mt, model.elements[c], cc, u; tangent = false)
+            cd = celldofs(cc)
+            @inbounds for k in 1:model.nbf; ft[cd[k]] += fe[k]; end
+        end
+    end
+    fill!(f, 0.0)
+    for t in 1:nth; f .+= ws[t][2]; end
     return f
+end
+
+const _WORKSPACES = IdDict{PlasticSolidModel,Any}()
+function _workspaces(model::PlasticSolidModel, nth::Int, n::Int)
+    ws = get(_WORKSPACES, model, nothing)
+    (ws !== nothing && length(ws) == nth && length(ws[1][2]) == n) && return ws
+    _WORKSPACES[model] =
+        [(PlasticSolidModel(model.dh, model.mat, copy(model.cv), model.elements, model.bbar, model.density, model.nbf, model.nq,
+                            zeros(model.nbf), zeros(model.nbf, model.nbf), zeros(model.nbf), fill(zero(SymmetricTensor{2,3,Float64}), model.nbf, model.nq),
+                            fill(zero(SymmetricTensor{2,3,Float64}), model.nbf), fill(zero(Tensor{2,3,Float64}), model.nbf)),
+          zeros(n), CellCache(model.dh)) for _ in 1:nth]
 end
 
 "accept the pending integration point states of the latest evaluation as converged"

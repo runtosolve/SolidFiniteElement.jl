@@ -76,14 +76,16 @@ end
 
 """
     headed_stud_grid(; r_shank, r_head, t_head, embed, above = 0.0, r_above = r_shank, h = 2.5,
-                     nr = 2, extra = 2, origin = (0, 0, 0))
+                     nut = nothing, nr = 2, extra = 2, origin = (0, 0, 0))
 
 Hexahedral mesh of a headed stud standing along z with the top of the head at `origin[3]`: head of
 radius `r_head` and thickness `t_head` below it, shank of radius `r_shank` and length `embed` above
 it (to the concrete surface), and a further `above` of radius `r_above` (reduced for a threaded
-rod) ending at the loaded end. `h` is the target layer height.
+rod) ending at the loaded end. `nut = (z = ..., t = ..., r = ...)` adds a nut (or nut and washer)
+of radius `r` and thickness `t` whose underside is `z` above the concrete surface, part of the
+same body; its underside and top are free faces. `h` is the target layer height.
 """
-function headed_stud_grid(; r_shank, r_head, t_head, embed, above = 0.0, r_above = r_shank, h = 2.5,
+function headed_stud_grid(; r_shank, r_head, t_head, embed, above = 0.0, r_above = r_shank, h = 2.5, nut = nothing,
                           nr::Int = 2, extra::Int = 2, origin = (0.0, 0.0, 0.0))
     seg(z0, z1) = range(z0, z1; length = max(2, round(Int, (z1 - z0) / h) + 1))
     zh = seg(-t_head, 0.0); zs = seg(0.0, embed)
@@ -91,13 +93,62 @@ function headed_stud_grid(; r_shank, r_head, t_head, embed, above = 0.0, r_above
     append!(z, zh); append!(r, fill(r_shank, length(zh))); append!(ro, fill(r_head, length(zh)))
     append!(z, zs[2:end]); append!(r, fill(r_shank, length(zs) - 1)); append!(ro, zeros(length(zs) - 1))
     if above > 0
-        za = seg(embed, embed + above)
-        append!(z, za[2:end]); append!(r, fill(r_above, length(za) - 1)); append!(ro, zeros(length(za) - 1))
+        bands = nut === nothing ? [(embed, embed + above, 0.0)] :
+                [(embed, embed + nut.z, 0.0), (embed + nut.z, embed + nut.z + nut.t, float(nut.r)), (embed + nut.z + nut.t, embed + above, 0.0)]
+        for (z0, z1, rn) in bands
+            z1 > z0 + 1e-9 || continue
+            za = seg(z0, z1)
+            append!(z, za[2:end]); append!(r, fill(r_above, length(za) - 1)); append!(ro, fill(rn, length(za) - 1))
+            rn > 0 && (ro[end-length(za)+1] = rn)          # the nut's underside layer carries the rings too
+        end
     end
     grid = revolved_hex_grid(z, r; r_out = ro, nr, extra)
     o = Vec(float.(origin)...)
     nodes = [Ferrite.Node(n.x + o) for n in grid.nodes]
     return Grid(grid.cells, nodes)
+end
+
+"""
+    structured_hex_grid(xs, ys, zs; keep = (x, y, z) -> true)
+
+Hexahedral mesh on the tensor grid of the sorted coordinate lines `xs`, `ys`, `zs`, keeping the
+cells whose centre `(x, y, z)` satisfies `keep`: a plate with holes, a plate with the walls of an
+upright on it (one body with shared nodes), a block with a slot. Nodes used by no kept cell are
+dropped. Node coordinates are the grid lines, so put the faces of a wall or the edges of a plate
+on the lines.
+"""
+function structured_hex_grid(xs::AbstractVector, ys::AbstractVector, zs::AbstractVector; keep = (x, y, z) -> true)
+    nx, ny, nz = length(xs), length(ys), length(zs)
+    (nx >= 2 && ny >= 2 && nz >= 2) || throw(ArgumentError("at least two lines in every direction"))
+    (issorted(xs) && issorted(ys) && issorted(zs)) || throw(ArgumentError("the coordinate lines must be sorted"))
+    id = zeros(Int, nx, ny, nz)
+    nodes = Ferrite.Node{3,Float64}[]
+    node(i, j, k) = (id[i, j, k] == 0 && (push!(nodes, Ferrite.Node((xs[i], ys[j], zs[k]))); id[i, j, k] = length(nodes)); id[i, j, k])
+    cells = Hexahedron[]
+    for k in 1:nz-1, j in 1:ny-1, i in 1:nx-1
+        keep((xs[i] + xs[i+1]) / 2, (ys[j] + ys[j+1]) / 2, (zs[k] + zs[k+1]) / 2) || continue
+        push!(cells, Hexahedron((node(i, j, k), node(i + 1, j, k), node(i + 1, j + 1, k), node(i, j + 1, k),
+                                 node(i, j, k + 1), node(i + 1, j, k + 1), node(i + 1, j + 1, k + 1), node(i, j + 1, k + 1))))
+    end
+    isempty(cells) && throw(ArgumentError("no cell kept"))
+    return Grid(cells, nodes)
+end
+
+"""
+    lines(L; h, at = Float64[])
+
+Coordinate lines from `0` to `L`: the values `at` and the ends, with the gaps between them filled
+at a spacing of at most `h` (equal within each gap).
+"""
+function lines(L; h, at = Float64[])
+    pts = sort!(unique!(vcat(0.0, float(L), Float64[a for a in at if 0 < a < L])))
+    out = [pts[1]]
+    for k in 2:length(pts)
+        n = max(1, ceil(Int, (pts[k] - pts[k-1]) / h - 1e-9))
+        append!(out, pts[k-1] .+ (pts[k] - pts[k-1]) .* (1:n-1) ./ n)
+        push!(out, pts[k])                                   # the given values exactly, so faces can be selected on them
+    end
+    return out
 end
 
 """

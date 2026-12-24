@@ -25,7 +25,7 @@ export PlasticSolidModel, assemble_internal!, internal_force!, commit!, restore!
 export ExplicitSolid, step!
 # critical_timestep, fix!, prescribe!, reaction and kinetic_energy are not exported: LDPM.jl uses the
 # same names for its lattice, and SteelConcreteBond.jl extends LDPM's to the solid.
-export revolved_hex_grid, headed_stud_grid, boundary_facets, surface_nodes
+export revolved_hex_grid, headed_stud_grid, structured_hex_grid, lines, boundary_facets, surface_nodes
 
 include("plasticity.jl")
 include("nonlinear.jl")
