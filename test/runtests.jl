@@ -142,7 +142,7 @@ end
     L = 20.0; A = 4.0
     grid = generate_grid(Hexahedron, (2, 2, 20), Vec(0.0, 0.0, 0.0), Vec(2.0, 2.0, L))
     dh = solid_dh(grid); model = PlasticSolidModel(dh, J2Solid(E, ν, HARD); density = 7.85e-9)
-    dt = 0.8 * critical_timestep(model)
+    dt = 0.8 * SFE.critical_timestep(model)
     es = ExplicitSolid(model; dt)
     @test es.mass_scale == 1.0
     @test sum(es.mass) ≈ 3 * 7.85e-9 * A * L
