@@ -147,20 +147,46 @@ end
     @test es.mass_scale == 1.0
     @test sum(es.mass) ≈ 3 * 7.85e-9 * A * L
     nd = node_dofs(dh)
-    fix!(es, nd[3, nodes_on(grid, x -> x[3] < 1e-9)])
-    fix!(es, nd[1, nodes_on(grid, x -> x[1] < 1e-9)]); fix!(es, nd[2, nodes_on(grid, x -> x[2] < 1e-9)])
+    SFE.fix!(es, nd[3, nodes_on(grid, x -> x[3] < 1e-9)])
+    SFE.fix!(es, nd[1, nodes_on(grid, x -> x[1] < 1e-9)]); SFE.fix!(es, nd[2, nodes_on(grid, x -> x[2] < 1e-9)])
     δ = 0.01; T1 = 2e-5
-    c = prescribe!(es, nd[3, nodes_on(grid, x -> x[3] > L - 1e-9)], t -> t < T1 ? δ / T1 : 0.0)
+    c = SFE.prescribe!(es, nd[3, nodes_on(grid, x -> x[3] > L - 1e-9)], t -> t < T1 ? δ / T1 : 0.0)
     W = 0.0; R = 0.0
     while es.t < T1 + 1.5e-4
-        R0 = reaction(es, c); step!(es, dt; damping = es.t < T1 ? 0.0 : 2e5)
-        R = reaction(es, c); es.t <= T1 + dt && (W += 0.5 * (R0 + R) * δ / T1 * dt)
+        R0 = SFE.reaction(es, c); step!(es, dt; damping = es.t < T1 ? 0.0 : 2e5)
+        R = SFE.reaction(es, c); es.t <= T1 + dt && (W += 0.5 * (R0 + R) * δ / T1 * dt)
     end
     @test R ≈ E * A * δ / L rtol = 0.01
-    @test kinetic_energy(es) < 1e-3 * 0.5 * E * A * δ^2 / L
+    @test SFE.kinetic_energy(es) < 1e-3 * 0.5 * E * A * δ^2 / L
     @test W ≈ 0.5 * E * A * δ^2 / L rtol = 0.1          # work of the pull ≈ strain energy (plus the vibration damped out)
     σ = [p.σ[3, 3] for p in Iterators.flatten(element_results(model, es.u))]
     @test isapprox(maximum(σ), E * δ / L; rtol = 0.01) && isapprox(minimum(σ), E * δ / L; rtol = 0.01)
+end
+@testset "bodies of revolution and surface nodes" begin
+    g = generate_grid(Hexahedron, (2, 2, 2), Vec(0.0, 0.0, 0.0), Vec(1.0, 1.0, 1.0))
+    ids, n, A = surface_nodes(g)
+    @test length(ids) == 26 && sum(A) ≈ 6.0
+    @test all(k -> abs(maximum(abs, n[k])) ≈ 1 || abs(norm(n[k]) - 1) < 1e-12, eachindex(ids))
+    corner = findfirst(i -> g.nodes[i].x ≈ Vec(0.0, 0.0, 0.0), ids)
+    @test n[corner] ≈ Vec(-1.0, -1.0, -1.0) / sqrt(3)
+    @test 0.1 < A[corner] < 0.5
+    stud = headed_stud_grid(; r_shank = 8.0, r_head = 16.0, t_head = 8.0, embed = 40.0, above = 10.0, r_above = 6.0, h = 4.0)
+    ip = Lagrange{RefHexahedron,1}(); cv = CellValues(QuadratureRule{RefHexahedron}(2), ip^3, ip)
+    V = 0.0; dmin = Inf
+    for c in CellIterator(stud)
+        reinit!(cv, c)
+        for q in 1:8; w = getdetJdV(cv, q); V += w; dmin = min(dmin, w); end
+    end
+    @test dmin > 0
+    @test V ≈ π * (8^2 * 40 + 16^2 * 8 + 6^2 * 10) rtol = 0.04       # 16-gon approximation of the circle
+    ids, n, A = surface_nodes(stud)
+    r(i) = hypot(stud.nodes[i].x[1], stud.nodes[i].x[2])
+    head = [k for (k, i) in enumerate(ids) if abs(stud.nodes[i].x[3]) < 1e-9 && 8.01 < r(i) < 15.9]   # head top, away from its edge
+    @test length(head) == 16 && all(k -> n[k] ≈ Vec(0.0, 0.0, 1.0), head)
+    edge = [k for (k, i) in enumerate(ids) if abs(stud.nodes[i].x[3]) < 1e-9 && r(i) > 15.9]           # edge nodes blend top and side
+    @test length(edge) == 16 && all(k -> 0.6 < n[k][3] < 0.75, edge)
+    shank = [k for (k, i) in enumerate(ids) if 10 < stud.nodes[i].x[3] < 30]
+    @test all(k -> abs(n[k][3]) < 1e-12 && dot(n[k], Vec(stud.nodes[ids[k]].x[1], stud.nodes[ids[k]].x[2], 0.0)) / 8 > 0.98, shank)
 end
 
 end

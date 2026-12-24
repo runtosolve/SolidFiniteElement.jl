@@ -22,11 +22,13 @@ using Ferrite, LinearAlgebra, SparseArrays, Tensors
 export IsotropicHardening, yield_stress, J2Solid, PointState, return_mapping, von_mises
 export PlasticSolidModel, assemble_internal!, internal_force!, commit!, restore!, element_results,
        lumped_mass, critical_timestep, node_dofs, solve_nonlinear
-export ExplicitSolid, prescribe!, fix!, reaction, step!, kinetic_energy
+export ExplicitSolid, step!      # fix!, prescribe!, reaction and kinetic_energy are not exported: LDPM.jl uses the same names (SteelConcreteBond.jl merges them)
+export revolved_hex_grid, headed_stud_grid, boundary_facets, surface_nodes
 
 include("plasticity.jl")
 include("nonlinear.jl")
 include("solver.jl")
 include("explicit.jl")
+include("grids.jl")
 
 end
